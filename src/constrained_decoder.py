@@ -7,12 +7,12 @@ among the allowed tokens only.
 """
 
 import json
+from dataclasses import dataclass
 from typing import Any
 
-import numpy as np
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 
-from schema_fsm import FunctionSpec, SchemaFSM
+from .schema_fsm import FSMState, FunctionSpec, SchemaFSM
 
 
 class DecodingError(Exception):
@@ -25,6 +25,18 @@ class FunctionCallResult(BaseModel):
     prompt: str
     name: str
     parameters: dict[str, Any]
+
+
+@dataclass
+class _GenerationItem:
+    request: str
+    input_ids: list[int]
+    state: FSMState
+    generated: str = ""
+    steps: int = 0
+    allowed: list[int] | None = None
+    result: str | None = None
+    error: Exception | None = None
 
 
 class ConstrainedDecoder(BaseModel):
@@ -61,49 +73,160 @@ class ConstrainedDecoder(BaseModel):
 
     def _encode(self, text: str) -> list[int]:
         """Tokenize text with the SDK and return a flat id list."""
-        out = self.llm.encode(text)
-        return [int(t) for t in out.flatten().tolist()]
+        encoded = self.llm.encode(text)
+        return [int(token) for row in encoded.tolist() for token in row]
 
     def _pick(self, ids: list[int], allowed: list[int]) -> int:
         """Return the allowed token with the highest logit."""
         if len(allowed) == 1:
             return allowed[0]
-        logits = np.asarray(
-            self.llm.get_logits_from_input_ids(ids), dtype=float
-        )
-        idx = np.asarray(allowed)
-        return int(idx[int(np.argmax(logits[idx]))])
+        logits = self.llm.get_logits_from_input_ids(ids)
+        return max(allowed, key=lambda token: logits[token])
 
-    def generate_json(self, request: str) -> str:
-        """Run constrained generation and return the raw JSON text.
+    def _consume_token(self, item: _GenerationItem, token: int) -> None:
+        text = self.vocab[token]
+        item.input_ids.append(token)
+        item.state = self._fsm.advance(item.state, text)
+        item.generated += text
+        item.steps += 1
+        item.allowed = None
 
-        Raises:
-            DecodingError: On a dead end or when the budget runs out.
-        """
-        fsm = self._fsm
-        ids = self._encode(self.build_prompt(request))
-        state = fsm.initial_state()
-        generated = ""
-        steps = 0
-        while not fsm.is_done(state):
-            forced = fsm.forced_text(state)
+    def _advance_to_choice(self, item: _GenerationItem) -> None:
+        """Consume grammar-forced text and single-choice tokens."""
+        while not self._fsm.is_done(item.state):
+            forced = self._fsm.forced_text(item.state)
             if forced:
-                ids.extend(self._encode(forced))
-                state = fsm.advance(state, forced)
-                generated += forced
+                item.input_ids.extend(self._encode(forced))
+                item.state = self._fsm.advance(item.state, forced)
+                item.generated += forced
                 continue
-            if steps >= self.max_new_tokens:
+            if item.steps >= self.max_new_tokens:
                 raise DecodingError("Token budget exhausted.")
-            allowed = fsm.allowed_token_ids(state, self.vocab)
+            allowed = self._fsm.allowed_token_ids(item.state, self.vocab)
             if not allowed:
                 raise DecodingError("No valid token available.")
-            token = self._pick(ids, allowed)
-            text = self.vocab[token]
-            ids.append(token)
-            state = fsm.advance(state, text)
-            generated += text
-            steps += 1
-        return generated
+            if len(allowed) == 1:
+                self._consume_token(item, allowed[0])
+                continue
+            item.allowed = allowed
+            return
+        item.result = item.generated
+
+    def _best_tokens_batch(
+        self,
+        items: list[_GenerationItem],
+    ) -> list[int | None]:
+        input_ids_batch = [item.input_ids for item in items]
+        allowed_batch = [item.allowed or [] for item in items]
+        batch_picker = getattr(
+            self.llm, "get_best_tokens_from_input_ids_batch", None
+        )
+        if callable(batch_picker):
+            tokens = batch_picker(input_ids_batch, allowed_batch)
+            return [
+                None if token is None else int(token) for token in tokens
+            ]
+        return [
+            self._pick(item.input_ids, item.allowed)
+            if item.allowed
+            else None
+            for item in items
+        ]
+
+    def _generate_group(self, requests: list[str]) -> list[str | Exception]:
+        items: list[_GenerationItem] = []
+        for request in requests:
+            try:
+                input_ids = self._encode(self.build_prompt(request))
+                item = _GenerationItem(
+                    request=request,
+                    input_ids=input_ids,
+                    state=self._fsm.initial_state(),
+                )
+            except Exception as exc:
+                item = _GenerationItem(
+                    request=request,
+                    input_ids=[0],
+                    state=self._fsm.initial_state(),
+                    error=exc,
+                )
+            items.append(item)
+
+        reset_cache = getattr(self.llm, "reset_cache", None)
+        if callable(reset_cache):
+            reset_cache()
+        try:
+            while True:
+                for item in items:
+                    if item.result is not None or item.error is not None:
+                        continue
+                    try:
+                        self._advance_to_choice(item)
+                    except Exception as exc:
+                        item.error = exc
+
+                if not any(item.allowed for item in items):
+                    break
+
+                try:
+                    tokens = self._best_tokens_batch(items)
+                    if len(tokens) != len(items):
+                        raise RuntimeError(
+                            "Batched inference returned an unexpected number "
+                            "of tokens."
+                        )
+                except Exception as exc:
+                    for item in items:
+                        if item.allowed:
+                            item.error = exc
+                            item.allowed = None
+                    break
+
+                for item, token in zip(items, tokens):
+                    if not item.allowed:
+                        continue
+                    if token is None:
+                        item.error = DecodingError(
+                            "Inference returned no token for an active prompt."
+                        )
+                        item.allowed = None
+                        continue
+                    try:
+                        self._consume_token(item, token)
+                    except Exception as exc:
+                        item.error = exc
+                        item.allowed = None
+            return [
+                item.result
+                if item.result is not None
+                else item.error
+                if item.error is not None
+                else DecodingError("Generation ended without a result.")
+                for item in items
+            ]
+        finally:
+            if callable(reset_cache):
+                reset_cache()
+
+    def generate_json_batch(
+        self, requests: list[str], batch_size: int = 2
+    ) -> list[str | Exception]:
+        """Generate constrained JSON for requests in bounded batches."""
+        if batch_size < 1:
+            raise ValueError("Batch size must be at least one.")
+        results: list[str | Exception] = []
+        for start in range(0, len(requests), batch_size):
+            results.extend(
+                self._generate_group(requests[start: start + batch_size])
+            )
+        return results
+
+    def generate_json(self, request: str) -> str:
+        """Run constrained generation and return the raw JSON text."""
+        result = self.generate_json_batch([request], batch_size=1)[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     def _coerce(self, type_name: str, value: Any) -> Any:
         """Give numbers the exact Python type the schema asks for."""
@@ -113,19 +236,7 @@ class ConstrainedDecoder(BaseModel):
             return int(value)
         return value
 
-    def decode(self, request: str) -> FunctionCallResult:
-        """Produce the function call for one natural-language request.
-
-        Args:
-            request: The user's prompt.
-
-        Returns:
-            A validated FunctionCallResult.
-
-        Raises:
-            DecodingError: If generation or parsing fails.
-        """
-        raw = self.generate_json(request)
+    def _parse_result(self, request: str, raw: str) -> FunctionCallResult:
         try:
             data = json.loads(raw)
             name = data["name"]
@@ -139,3 +250,26 @@ class ConstrainedDecoder(BaseModel):
         return FunctionCallResult(
             prompt=request, name=name, parameters=params
         )
+
+    def decode_batch(
+        self, requests: list[str], batch_size: int = 2
+    ) -> list[FunctionCallResult | Exception]:
+        """Generate and validate calls while preserving per-prompt errors."""
+        generated = self.generate_json_batch(requests, batch_size)
+        results: list[FunctionCallResult | Exception] = []
+        for request, raw in zip(requests, generated):
+            if isinstance(raw, Exception):
+                results.append(raw)
+                continue
+            try:
+                results.append(self._parse_result(request, raw))
+            except Exception as exc:
+                results.append(exc)
+        return results
+
+    def decode(self, request: str) -> FunctionCallResult:
+        """Produce one validated function call."""
+        result = self.decode_batch([request], batch_size=1)[0]
+        if isinstance(result, Exception):
+            raise result
+        return result

@@ -9,22 +9,22 @@ actual characters a token would add to the output.
 import json
 from typing import Any
 
+import numpy as np
+
 
 def bytes_to_unicode() -> dict[int, str]:
     """Return the GPT-2 byte -> printable-unicode alphabet."""
-    keep = (
-        list(range(ord("!"), ord("~") + 1))
-        + list(range(ord("¡"), ord("¬") + 1))
-        + list(range(ord("®"), ord("ÿ") + 1))
+    keep = np.concatenate(
+        (
+            np.arange(ord("!"), ord("~") + 1),
+            np.arange(ord("¡"), ord("¬") + 1),
+            np.arange(ord("®"), ord("ÿ") + 1),
+        )
     )
-    chars = keep[:]
-    extra = 0
-    for byte in range(256):
-        if byte not in keep:
-            keep.append(byte)
-            chars.append(256 + extra)
-            extra += 1
-    return {b: chr(c) for b, c in zip(keep, chars)}
+    extra = np.setdiff1d(np.arange(256), keep)
+    byte_values = np.concatenate((keep, extra))
+    char_values = np.concatenate((keep, 256 + np.arange(extra.size)))
+    return dict(zip(byte_values.tolist(), map(chr, char_values.tolist())))
 
 
 def _extract_token_table(raw: Any) -> dict[str, int]:

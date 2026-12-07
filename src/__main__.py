@@ -5,13 +5,24 @@ import sys
 import time
 from typing import Any
 
-from .decoder import ConstrainedDecoder
+from .constrained_decoder import ConstrainedDecoder
 from .models import DataError, load_functions, load_prompts, save_results
 from .vocab import load_vocab
 
 DEFAULT_FUNCTIONS = "data/input/functions_definition.json"
 DEFAULT_INPUT = "data/input/function_calling_tests.json"
 DEFAULT_OUTPUT = "data/output/function_calling_results.json"
+
+
+def positive_int(value: str) -> int:
+    """Parse a positive integer command-line argument."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -43,6 +54,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_OUTPUT,
         help="JSON file where the results are written",
     )
+    parser.add_argument(
+        "--batch-size",
+        type=positive_int,
+        default=2,
+        help="number of prompts to decode together (default: 2)",
+    )
     return parser.parse_args(argv)
 
 
@@ -54,10 +71,8 @@ def load_llm() -> Any:
     """
     try:
         from llm_sdk import Small_LLM_Model
-    except ImportError:
-        raise RuntimeError(
-            "Cannot import llm_sdk. Copy the llm_sdk folder next to src/."
-        )
+    except ImportError as exc:
+        raise RuntimeError(f"Cannot import llm_sdk: {exc}") from exc
     try:
         return Small_LLM_Model()
     except Exception as exc:
@@ -89,13 +104,19 @@ def run(args: argparse.Namespace) -> int:
 
     start = time.time()
     rows: list[dict[str, Any]] = []
-    for i, prompt in enumerate(prompts, 1):
-        try:
-            rows.append(decoder.decode(prompt).model_dump())
-        except Exception as exc:  # keep going: one bad prompt is not fatal
-            print(f"Warning: prompt {i} skipped: {exc}", file=sys.stderr)
-        else:
-            print(f"[{i}/{len(prompts)}] {rows[-1]['name']}")
+    for batch_start in range(0, len(prompts), args.batch_size):
+        batch = prompts[batch_start: batch_start + args.batch_size]
+        results = decoder.decode_batch(batch, batch_size=args.batch_size)
+        for offset, result in enumerate(results, 1):
+            index = batch_start + offset
+            if isinstance(result, Exception):
+                print(
+                    f"Warning: prompt {index} skipped: {result}",
+                    file=sys.stderr,
+                )
+                continue
+            rows.append(result.model_dump())
+            print(f"[{index}/{len(prompts)}] {rows[-1]['name']}")
     try:
         save_results(args.output, rows)
     except DataError as exc:

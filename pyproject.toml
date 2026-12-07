@@ -5,9 +5,9 @@ description = "Function calling with a small LLM using constrained decoding"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "llm-sdk",
     "numpy>=1.26",
     "pydantic>=2.0",
-    # llm_sdk needs its own packages at runtime (see the note below).
 ]
  
 [dependency-groups]
@@ -20,13 +20,15 @@ dev = [
 [tool.uv]
 # Plain application, not an installable package: no build backend needed.
 package = false
- 
-# If the llm_sdk folder you copied has its own pyproject.toml, you can
-# declare it as a local dependency instead of listing its requirements:
-#
-#   [project] dependencies += ["llm-sdk"]
-#   [tool.uv.sources]
-#   llm-sdk = { path = "llm_sdk" }
+
+[tool.uv.sources]
+llm-sdk = { path = "llm_sdk", editable = false }
+torch = { index = "pytorch-cu126" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
  
 [tool.mypy]
 exclude = ['^llm_sdk/', '^\.venv/', '^build/']

@@ -1,5 +1,7 @@
 install:
-	uv sync
+	curl -LsSf https://astral.sh/uv/install.sh | sh
+	$$HOME/.local/bin/uv --version
+	$$HOME/.local/bin/uv sync
 
 run:
 	uv run python -m src
