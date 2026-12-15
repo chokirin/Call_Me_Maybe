@@ -264,7 +264,7 @@ The SDK reuses the model's key/value cache so each token step processes only new
 Claude (Anthropic) was used as an assistant to:
 
 - Discuss the constrained-decoding approach and state-machine structure.
-- Draft the first versions of modules in `src/` and `pyproject.toml`, which were then reviewed and tested.
+- Draft the first versions of modules in `src/schema_fsm.py` `src/vocab.py' and `pyproject.toml`, which were then reviewed and tested.
 - Find and fix bugs discovered during testing, including a missing opening quote on strings and non-finite numbers.
 - Draft this README.
 
