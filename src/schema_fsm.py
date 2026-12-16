@@ -325,7 +325,9 @@ class SchemaFSM(BaseModel):
         seg = self._segments(state.name)[state.index]
         nxt = seg.advance(state.seg_state, ch)
         if nxt is not None:
-            return state.model_copy(update={"seg_state": nxt})
+            return FSMState(
+                index=state.index, seg_state=nxt, name=state.name
+            )
         if not seg.is_final(state.seg_state):
             return None
         name = state.name

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from src.vocab import bytes_to_unicode, load_vocab
 
@@ -12,7 +13,7 @@ def test_bytes_to_unicode_maps_all_byte_values() -> None:
 
 
 def test_load_vocab_decodes_tokens_and_skips_special_and_invalid_utf8(
-    tmp_path,
+    tmp_path: Path,
 ) -> None:
     alphabet = bytes_to_unicode()
     encoded_text = "".join(alphabet[byte] for byte in b" hello")
