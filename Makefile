@@ -11,7 +11,7 @@ debug:
 
 clean:
 	find . -path './.venv' -prune -o -type d \( -name __pycache__ -o -name .mypy_cache -o -name .pytest_cache -o -name .ruff_cache \) -prune -exec rm -rf {} +
-	rm -rf output/*
+	rm -rf data/output/*
 
 lint:
 	uv run --no-sync flake8 .

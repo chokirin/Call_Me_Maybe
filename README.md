@@ -1,8 +1,8 @@
+*Created as part of the 42 curriculum by xinzhang*
+
 # Call Me Maybe
 
 > Function calling with a small language model, made reliable by constrained decoding.
-
-Created as part of the 42 curriculum by xinzhang.
 
 ## Overview
 
@@ -40,7 +40,7 @@ Small models can produce invalid JSON when prompted normally. Instead, this prog
 ├── llm_sdk/              # Provided wrapper around the model
 ├── data/
 │   └── input/            # Function definitions and test prompts
-├── output/               # Generated function-call results (not committed)
+│   └── output/           # Generated function-call results (not committed)
 └── src/
     ├── __init__.py
     ├── __main__.py       # CLI entry point and orchestration
@@ -64,6 +64,11 @@ NumPy is declared as a runtime dependency and installed by `uv sync`. The applic
 
 ```bash
 make install     # Create the virtual environment and install dependencies
+
+#export UV_PROJECT_ENVIRONMENT=/goinfre/xinzhang/callmemaybe-venv
+
+uv sync
+make run
 make run         # Run with the default input and output paths
 make debug       # Run under pdb
 make lint        # Run Flake8 and mypy with the required flags
@@ -86,7 +91,7 @@ uv run python -m src \
 | --- | --- |
 | `--functions_definition` | `data/input/functions_definition.json` |
 | `--input` | `data/input/function_calling_tests.json` |
-| `--output` | `output/function_calling_results.json` |
+| `--output` | `data/output/function_calling_results.json` |
 | `--batch-size` | `2` (prompts decoded together; lower to `1` if memory is tight) |
 
 The output folder is created if it does not exist. Setup errors are reported as a one-line message on stderr with exit code 1. If an individual prompt cannot be decoded, it is skipped with a warning and the remaining prompts are processed.
@@ -99,7 +104,7 @@ uv run python -m src
 uv run python -m src \
   --functions_definition data/input/functions_definition.json \
   --input data/input/function_calling_tests.json \
-  --output output/function_calling_results.json
+  --output data/output/function_calling_results.json
 ```
 
 Example console output:
@@ -107,7 +112,7 @@ Example console output:
 ```text
 [1/2] fn_add_numbers
 [2/2] fn_reverse_string
-Wrote 2/2 results to output/function_calling_results.json in 12.3s
+Wrote 2/2 results to data/output/function_calling_results.json in 12.3s
 ```
 
 Example result file:
