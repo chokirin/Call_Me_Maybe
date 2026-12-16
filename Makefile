@@ -10,7 +10,8 @@ debug:
 	uv run python -m pdb -m src
 
 clean:
-	rm -rf __pycache__ .mypy_cache .pytest_cache output/*
+	find . -path './.venv' -prune -o -type d \( -name __pycache__ -o -name .mypy_cache -o -name .pytest_cache -o -name .ruff_cache \) -prune -exec rm -rf {} +
+	rm -rf output/*
 
 lint:
 	flake8 .
