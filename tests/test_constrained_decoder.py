@@ -72,6 +72,42 @@ def test_generation_batches_prompts_and_preserves_input_order() -> None:
     assert llm.batch_sizes == [2]
 
 
+def test_build_prompt_distinguishes_arithmetic_operations() -> None:
+    decoder = ConstrainedDecoder(
+        llm=FakeLLM(),
+        functions=[
+            FunctionSpec(
+                name="fn_add_numbers",
+                parameters={"a": "number", "b": "number"},
+                description="Add numbers and return their sum.",
+            ),
+            FunctionSpec(
+                name="fn_multiply_numbers",
+                parameters={"a": "number", "b": "number"},
+                description="Multiply numbers and return their product.",
+            ),
+            FunctionSpec(
+                name="fn_subtract_numbers",
+                parameters={"a": "number", "b": "number"},
+                description="Subtract numbers and return the difference.",
+            ),
+            FunctionSpec(
+                name="fn_divide_numbers",
+                parameters={"a": "number", "b": "number"},
+                description="Divide numbers and return the quotient.",
+            ),
+        ],
+        vocab={},
+    )
+
+    prompt = decoder.build_prompt("What is the sum of 3 and 5?")
+
+    assert "Choose by the requested operation" in prompt
+    assert "sum/add/plus means addition" in prompt
+    assert "difference/subtract/minus means subtraction" in prompt
+    assert "quotient/divide/divided by means division" in prompt
+
+
 def test_parse_rejects_numeric_arguments_absent_from_request() -> None:
     decoder = ConstrainedDecoder(
         llm=FakeLLM(),

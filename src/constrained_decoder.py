@@ -70,6 +70,11 @@ class ConstrainedDecoder(BaseModel):
         lines = [
             "Choose the function that answers the request and extract "
             "its arguments exactly as written in the request.",
+            "Choose by the requested operation, not only by matching "
+            "argument types. For arithmetic, sum/add/plus means addition, "
+            "product/multiply/times means multiplication, "
+            "difference/subtract/minus means subtraction, and "
+            "quotient/divide/divided by means division.",
             "",
             "Available functions:",
         ]

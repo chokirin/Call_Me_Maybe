@@ -1,7 +1,52 @@
 [
   {
+    "name": "fn_add_numbers",
+    "description": "Add two numbers together and return their sum (addition, plus).",
+    "parameters": {
+      "a": {
+        "type": "number"
+      },
+      "b": {
+        "type": "number"
+      }
+    },
+    "returns": {
+      "type": "number"
+    }
+  },
+  {
+    "name": "fn_subtract_numbers",
+    "description": "Subtract the second number from the first and return the difference (subtraction, minus).",
+    "parameters": {
+      "a": {
+        "type": "number"
+      },
+      "b": {
+        "type": "number"
+      }
+    },
+    "returns": {
+      "type": "number"
+    }
+  },
+  {
+    "name": "fn_divide_numbers",
+    "description": "Divide the first number by the second and return the quotient (division).",
+    "parameters": {
+      "a": {
+        "type": "number"
+      },
+      "b": {
+        "type": "number"
+      }
+    },
+    "returns": {
+      "type": "number"
+    }
+  },
+  {
     "name": "fn_multiply_numbers",
-    "description": "Multiply two numbers together and return their product.",
+    "description": "Multiply two numbers together and return their product (multiplication, times).",
     "parameters": {
       "a": {
         "type": "number"
