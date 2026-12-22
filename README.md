@@ -216,6 +216,8 @@ The model's vocabulary uses a byte-level BPE alphabet. For example, `Ġ` represe
 
 The output is valid JSON matching the schema by construction: keys, types, and punctuation can only be produced in the allowed form; all required parameters are present; and extra keys cannot appear. This does not depend on the model. The decoder was tested with random logits (an adversarial model) many times, confirming every result parses and matches the schema.
 
+Before accepting a call, the decoder also checks that argument values are grounded in the request: numbers must appear as numeric literals (with enough occurrences for repeated values), and strings must appear verbatim. Unquoted edge whitespace is trimmed only when the trimmed value appears in the request; explicitly quoted values preserve whitespace. For regex replacement requests, number and vowel patterns are accepted only when they match exactly the intended spans in the source string; unquoted “asterisk(s)” maps to `*`. Boolean and null values must be explicitly mentioned. Calls with ungrounded values are rejected and skipped, so incomplete prompts do not produce guessed parameters. This conservative check may also reject values that are normalized or inferred rather than copied from the request.
+
 ### Accuracy and speed
 
 Constrained decoding guarantees format, not correctness. Choosing the right function and arguments still depends on the model. Measure performance on your own test set:

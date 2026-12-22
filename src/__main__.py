@@ -100,6 +100,11 @@ def run(args: argparse.Namespace) -> int:
         )
     except (DataError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        print(
+            "Output not written; any existing file was left unchanged: "
+            f"{args.output}",
+            file=sys.stderr,
+        )
         return 1
 
     start = time.time()

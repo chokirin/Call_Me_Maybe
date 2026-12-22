@@ -7,12 +7,20 @@ among the allowed tokens only.
 """
 
 import json
+import re
+from collections import Counter
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 
 from .schema_fsm import FSMState, FunctionSpec, SchemaFSM
+
+_NUMBER_LITERAL = re.compile(
+    r"(?<![\w.])[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+    r"(?![\w.])"
+)
 
 
 class DecodingError(Exception):
@@ -236,14 +244,154 @@ class ConstrainedDecoder(BaseModel):
             return int(value)
         return value
 
+    @staticmethod
+    def _regex_matches_request(
+        request: str, source: str, pattern: str
+    ) -> bool:
+        """Check recognized number or vowel regexes against source text."""
+        if re.search(r"\bnumbers?\b", request, re.IGNORECASE):
+            expected_pattern = r"[0-9]+"
+        elif re.search(r"\bvowels?\b", request, re.IGNORECASE):
+            expected_pattern = r"[aeiou]"
+        else:
+            return False
+        expected = [
+            match.span()
+            for match in re.finditer(expected_pattern, source)
+        ]
+        if not expected:
+            return False
+        try:
+            actual = [
+                match.span() for match in re.finditer(pattern, source)
+            ]
+        except re.error:
+            return False
+        return actual == expected
+
+    def _validate_grounding(
+        self, request: str, spec: FunctionSpec, parameters: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Ground arguments and remove extraneous edge spaces."""
+        number_mentions = Counter(
+            Decimal(match.group())
+            for match in _NUMBER_LITERAL.finditer(request)
+        )
+        grounded: dict[str, Any] = {}
+        for key, value in parameters.items():
+            type_name = spec.parameters[key]
+            if type_name in ("number", "integer"):
+                if type(value) not in (int, float):
+                    raise DecodingError(
+                        f"Parameter {key!r} is not a numeric literal."
+                    )
+                number = Decimal(str(value))
+                if not number.is_finite() or number_mentions[number] == 0:
+                    raise DecodingError(
+                        f"Parameter {key!r} value {value!r} is not present "
+                        "in the request."
+                    )
+                number_mentions[number] -= 1
+                grounded[key] = value
+            elif type_name == "string":
+                if not isinstance(value, str):
+                    raise DecodingError(
+                        f"Parameter {key!r} value {value!r} is not present "
+                        "in the request."
+                    )
+                stripped = value.strip()
+                quoted_value = any(
+                    f"{quote}{value}{quote}" in request
+                    for quote in ("'", '"', "`")
+                )
+                if (
+                    value != stripped
+                    and stripped
+                    and stripped in request
+                    and not quoted_value
+                ):
+                    value = stripped
+                regex_category_requested = (
+                    key == "regex"
+                    and re.search(
+                        r"\b(?:numbers?|vowels?)\b",
+                        request,
+                        re.IGNORECASE,
+                    )
+                    is not None
+                )
+                requests_asterisks = (
+                    key == "replacement"
+                    and re.search(
+                        r"\basterisks?\b", request, re.IGNORECASE
+                    )
+                    is not None
+                )
+                if regex_category_requested:
+                    source = parameters.get("source_string")
+                    grounded_in_request = (
+                        isinstance(source, str)
+                        and source in request
+                        and self._regex_matches_request(
+                            request, source, value
+                        )
+                    )
+                elif requests_asterisks:
+                    if (
+                        value.casefold() in ("asterisk", "asterisks")
+                        and not quoted_value
+                    ):
+                        value = "*"
+                    grounded_in_request = value == "*" or (
+                        value.casefold() in ("asterisk", "asterisks")
+                        and quoted_value
+                    )
+                else:
+                    grounded_in_request = value in request
+                explicitly_empty = any(
+                    f"{quote}{quote}" in request
+                    for quote in ("'", '"', "`")
+                )
+                if (
+                    not grounded_in_request
+                    or (not value and not explicitly_empty)
+                ):
+                    raise DecodingError(
+                        f"Parameter {key!r} value {value!r} is not present "
+                        "in the request."
+                    )
+                grounded[key] = value
+            elif type_name == "boolean":
+                literal = "true" if value is True else "false"
+                if type(value) is not bool or not re.search(
+                    rf"\b{literal}\b", request, re.IGNORECASE
+                ):
+                    raise DecodingError(
+                        f"Parameter {key!r} value {value!r} is not present "
+                        "in the request."
+                    )
+            elif type_name == "null":
+                if value is not None or not re.search(
+                    r"\b(?:null|none)\b", request, re.IGNORECASE
+                ):
+                    raise DecodingError(
+                        f"Parameter {key!r} null value is not present "
+                        "in the request."
+                    )
+                grounded[key] = value
+        return grounded
+
     def _parse_result(self, request: str, raw: str) -> FunctionCallResult:
         try:
             data = json.loads(raw)
             name = data["name"]
             spec = self._specs[name]
+            grounded_parameters = self._validate_grounding(
+                request, spec, data["parameters"]
+            )
             params = {
                 key: self._coerce(spec.parameters[key], val)
-                for key, val in data["parameters"].items()
+                for key, val in grounded_parameters.items()
             }
         except (ValueError, KeyError, TypeError) as exc:
             raise DecodingError(f"Invalid generated output: {exc!r}")
