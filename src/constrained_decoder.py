@@ -5,9 +5,10 @@ text (keys, punctuation, the tail of a function name) is appended
 without calling the model; everywhere else the model's logits choose
 among the allowed tokens only.
 """
-
 import json
+import math
 import re
+import sys
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
@@ -47,8 +48,25 @@ class _GenerationItem:
     error: Exception | None = None
 
 
+def _log_sum_exp(values: list[float]) -> float:
+    """Return log(sum(exp(v))) without overflow."""
+    top = max(values)
+    return top + math.log(sum(math.exp(v - top) for v in values))
+
+
+def _log_prob(logits: list[float], token_id: int) -> float:
+    """Compute numerically stable log-softmax probability for token_id."""
+    return logits[token_id] - _log_sum_exp(logits)
+
+
 class ConstrainedDecoder(BaseModel):
-    """Turns a natural-language request into a schema-valid call."""
+    """Turns a natural-language request into a schema-valid call.
+
+    After the function name is chosen, the model is asked a Yes/No
+    question: "does this function do what the request asks?". If the
+    Yes-minus-No score is below ``min_match_margin`` the request is
+    rejected with a DecodingError instead of calling the wrong function.
+    """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -56,31 +74,42 @@ class ConstrainedDecoder(BaseModel):
     functions: list[FunctionSpec]
     vocab: dict[int, str]
     max_new_tokens: int = 200
+    min_match_margin: float = 0.0
+    debug_margins: bool = False
 
     _fsm: SchemaFSM = PrivateAttr()
     _specs: dict[str, FunctionSpec] = PrivateAttr(default_factory=dict)
+    _yes_ids: list[int] = PrivateAttr(default_factory=list)
+    _no_ids: list[int] = PrivateAttr(default_factory=list)
 
     def model_post_init(self, __context: Any) -> None:
-        """Build the FSM once; it caches allowed tokens across prompts."""
+        """Build the FSM once and find the Yes/No answer tokens."""
         self._fsm = SchemaFSM(functions=self.functions)
         self._specs = {f.name: f for f in self.functions}
+        yes = self._first_token_ids(("Yes", " Yes", "yes", " yes"))
+        no = self._first_token_ids(("No", " No", "no", " no"))
+        shared = set(yes) & set(no)
+        self._yes_ids = [t for t in yes if t not in shared]
+        self._no_ids = [t for t in no if t not in shared]
+        if not self._yes_ids or not self._no_ids:
+            raise ValueError("Cannot find distinct Yes/No tokens.")
+
+    @staticmethod
+    def _params_text(spec: FunctionSpec) -> str:
+        """Return 'a: number, b: number' for a function."""
+        return ", ".join(f"{k}: {t}" for k, t in spec.parameters.items())
 
     def build_prompt(self, request: str) -> str:
-        """Describe the functions and the request for the model."""
+        """Describe the available functions and the request for the model."""
         lines = [
-            "Choose the function that answers the request and extract "
-            "its arguments exactly as written in the request.",
-            "Choose by the requested operation, not only by matching "
-            "argument types. For arithmetic, sum/add/plus means addition, "
-            "product/multiply/times means multiplication, "
-            "difference/subtract/minus means subtraction, and "
-            "quotient/divide/divided by means division.",
+            "Select the single best matching function for the request and "
+            "extract its arguments strictly matching the parameter types.",
             "",
             "Available functions:",
         ]
         for spec in self.functions:
-            params = ", ".join(f"{k}: {t}" for k, t in spec.parameters.items())
-            lines.append(f"- {spec.name}({params}): {spec.description}")
+            params = self._params_text(spec)
+            lines.append(f"- {spec.description} -> {spec.name}({params})")
         lines += ["", f"Request: {request}", "Answer as JSON:", ""]
         return "\n".join(lines)
 
@@ -89,12 +118,87 @@ class ConstrainedDecoder(BaseModel):
         encoded = self.llm.encode(text)
         return [int(token) for row in encoded.tolist() for token in row]
 
+    def _first_token_ids(self, words: tuple[str, ...]) -> list[int]:
+        """Return the distinct first token id of each word."""
+        found: list[int] = []
+        for word in words:
+            ids = self._encode(word)
+            if ids and ids[0] not in found:
+                found.append(ids[0])
+        return found
+
     def _pick(self, ids: list[int], allowed: list[int]) -> int:
         """Return the allowed token with the highest logit."""
         if len(allowed) == 1:
             return allowed[0]
         logits = self.llm.get_logits_from_input_ids(ids)
         return max(allowed, key=lambda token: logits[token])
+
+    def _select_best_function(self, item: _GenerationItem) -> str:
+        """Score every function name in full and return the best one."""
+        best_name = self.functions[0].name
+        best_score = -math.inf
+
+        for fn in self.functions:
+            candidate_ids = self._encode(fn.name + '"')
+            cur_ids = list(item.input_ids)
+            total_log_prob = 0.0
+
+            for tid in candidate_ids:
+                logits = self.llm.get_logits_from_input_ids(cur_ids)
+                total_log_prob += _log_prob(logits, tid)
+                cur_ids.append(tid)
+
+            score = total_log_prob / len(candidate_ids)
+            if score > best_score:
+                best_score = score
+                best_name = fn.name
+        return best_name
+
+    def _match_margin(self, request: str, name: str) -> float:
+        """Ask the model whether ``name`` does what the request asks.
+
+        Returns:
+            log P(Yes) - log P(No) over the answer tokens; positive means
+            the model believes the function fits the request.
+        """
+        spec = self._specs[name]
+        prompt = "\n".join(
+            [
+                "Decide whether a function can do what a request asks.",
+                "",
+                f"Function: {name}({self._params_text(spec)})",
+                f"Description: {spec.description}",
+                f"Request: {request}",
+                "",
+                "Does this function perform exactly the operation the "
+                "request asks for? Answer Yes or No.",
+                "Answer:",
+            ]
+        )
+        logits = self.llm.get_logits_from_input_ids(self._encode(prompt))
+        yes = _log_sum_exp([logits[t] for t in self._yes_ids])
+        no = _log_sum_exp([logits[t] for t in self._no_ids])
+        return yes - no
+
+    def _verify_match(self, item: _GenerationItem, name: str) -> None:
+        """Reject the request if the chosen function does not fit it.
+
+        Raises:
+            DecodingError: If the Yes/No margin is below the threshold.
+        """
+        margin = self._match_margin(item.request, name)
+        if self.debug_margins:
+            print(
+                f"[match] {name} margin={margin:+.2f} "
+                f"request={item.request!r}",
+                file=sys.stderr,
+            )
+        if margin < self.min_match_margin:
+            raise DecodingError(
+                "No available function matches this request "
+                f"(closest: {name!r}, match score {margin:+.2f})."
+            )
 
     def _consume_token(self, item: _GenerationItem, token: int) -> None:
         text = self.vocab[token]
@@ -105,14 +209,30 @@ class ConstrainedDecoder(BaseModel):
         item.allowed = None
 
     def _advance_to_choice(self, item: _GenerationItem) -> None:
-        """Consume grammar-forced text and single-choice tokens."""
+        """Consume forced text, check the name, take sole options."""
         while not self._fsm.is_done(item.state):
+            # Score whole function names (avoids first-token bias), then
+            # check with a Yes/No question that the function really fits.
+            if (
+                item.state.name is None
+                and item.state.index == 1
+                and item.state.seg_state == ("", 0)
+            ):
+                chosen = self._select_best_function(item)
+                self._verify_match(item, chosen)
+                item.input_ids.extend(self._encode(chosen))
+                item.state = self._fsm.advance(item.state, chosen)
+                item.generated += chosen
+                item.steps += 1
+                continue
+
             forced = self._fsm.forced_text(item.state)
             if forced:
                 item.input_ids.extend(self._encode(forced))
                 item.state = self._fsm.advance(item.state, forced)
                 item.generated += forced
                 continue
+
             if item.steps >= self.max_new_tokens:
                 raise DecodingError("Token budget exhausted.")
             allowed = self._fsm.allowed_token_ids(item.state, self.vocab)
@@ -241,163 +361,116 @@ class ConstrainedDecoder(BaseModel):
             raise result
         return result
 
-    def _coerce(self, type_name: str, value: Any) -> Any:
-        """Give numbers the exact Python type the schema asks for."""
-        if type_name == "number":
-            return float(value)
-        if type_name == "integer":
-            return int(value)
-        return value
+    @staticmethod
+    def _path_literals(request: str) -> list[str]:
+        """Extract absolute Unix and Windows paths exactly as requested."""
+        matches = re.findall(
+            r"""(?:[A-Za-z]:[\\/]|/)[^\s"'`<>]+""",
+            request,
+        )
+        return [path.rstrip(".,;:!?") for path in matches]
 
     @staticmethod
-    def _regex_matches_request(
-        request: str, source: str, pattern: str
-    ) -> bool:
-        """Check recognized number or vowel regexes against source text."""
-        if re.search(r"\bnumbers?\b", request, re.IGNORECASE):
-            expected_pattern = r"[0-9]+"
-        elif re.search(r"\bvowels?\b", request, re.IGNORECASE):
-            expected_pattern = r"[aeiou]"
-        else:
-            return False
-        expected = [
-            match.span()
-            for match in re.finditer(expected_pattern, source)
-        ]
-        if not expected:
-            return False
-        try:
-            actual = [
-                match.span() for match in re.finditer(pattern, source)
-            ]
-        except re.error:
-            return False
-        return actual == expected
+    def _requested_template(request: str) -> str | None:
+        """Return template text explicitly introduced by its input label."""
+        match = re.fullmatch(
+            r"\s*Format template:\s*(.*?)\s*",
+            request,
+            re.IGNORECASE | re.DOTALL,
+        )
+        return match.group(1) if match is not None else None
 
-    def _validate_grounding(
-        self, request: str, spec: FunctionSpec, parameters: dict[str, Any]
+    def _validate_parameters(
+        self,
+        request: str,
+        spec: FunctionSpec,
+        parameters: dict[str, Any],
     ) -> dict[str, Any]:
-        """Ground arguments and remove extraneous edge spaces."""
+        """Check schema types and that numeric arguments are in the request."""
+        if not isinstance(parameters, dict):
+            raise DecodingError("Parameters must be a JSON object.")
+
+        missing = set(spec.parameters.keys()) - set(parameters.keys())
+        extra = set(parameters.keys()) - set(spec.parameters.keys())
+        if missing or extra:
+            raise DecodingError(
+                f"Parameter mismatch (missing={sorted(missing)}, "
+                f"extra={sorted(extra)})."
+            )
+
         number_mentions = Counter(
             Decimal(match.group())
             for match in _NUMBER_LITERAL.finditer(request)
         )
-        grounded: dict[str, Any] = {}
-        for key, value in parameters.items():
-            type_name = spec.parameters[key]
-            if type_name in ("number", "integer"):
-                if type(value) not in (int, float):
+
+        validated: dict[str, Any] = {}
+        for key, type_name in spec.parameters.items():
+            value = parameters[key]
+            if type_name == "string":
+                if not isinstance(value, str):
+                    raise DecodingError(f"{key!r} must be a string.")
+                if key == "template":
+                    requested_template = self._requested_template(request)
+                    if requested_template is not None:
+                        value = requested_template
+                elif key == "path":
+                    requested_paths = self._path_literals(request)
+                    if requested_paths and value not in requested_paths:
+                        without_root_slash = next(
+                            (
+                                path
+                                for path in requested_paths
+                                if path.startswith("/")
+                                and value == path[1:]
+                            ),
+                            None,
+                        )
+                        if without_root_slash is None:
+                            raise DecodingError(
+                                f"Parameter {key!r} value {value!r} does "
+                                "not match a path in the request."
+                            )
+                        value = without_root_slash
+                if value not in request:
                     raise DecodingError(
-                        f"Parameter {key!r} is not a numeric literal."
+                        f"Parameter {key!r} value {value!r} is not present "
+                        "in the request."
                     )
+            elif type_name in ("integer", "number"):
+                if type_name == "integer" and type(value) is not int:
+                    raise DecodingError(f"{key!r} must be an integer.")
+                if type_name == "number" and type(value) not in (int, float):
+                    raise DecodingError(f"{key!r} must be a number.")
                 number = Decimal(str(value))
                 if not number.is_finite() or number_mentions[number] == 0:
                     raise DecodingError(
-                        f"Parameter {key!r} value {value!r} is not present "
-                        "in the request."
+                        f"Parameter {key!r} value is not present in the "
+                        "request."
                     )
                 number_mentions[number] -= 1
-                grounded[key] = value
-            elif type_name == "string":
-                if not isinstance(value, str):
-                    raise DecodingError(
-                        f"Parameter {key!r} value {value!r} is not present "
-                        "in the request."
-                    )
-                stripped = value.strip()
-                quoted_value = any(
-                    f"{quote}{value}{quote}" in request
-                    for quote in ("'", '"', "`")
-                )
-                if (
-                    value != stripped
-                    and stripped
-                    and stripped in request
-                    and not quoted_value
-                ):
-                    value = stripped
-                regex_category_requested = (
-                    key == "regex"
-                    and re.search(
-                        r"\b(?:numbers?|vowels?)\b",
-                        request,
-                        re.IGNORECASE,
-                    )
-                    is not None
-                )
-                requests_asterisks = (
-                    key == "replacement"
-                    and re.search(
-                        r"\basterisks?\b", request, re.IGNORECASE
-                    )
-                    is not None
-                )
-                if regex_category_requested:
-                    source = parameters.get("source_string")
-                    grounded_in_request = (
-                        isinstance(source, str)
-                        and source in request
-                        and self._regex_matches_request(
-                            request, source, value
-                        )
-                    )
-                elif requests_asterisks:
-                    if (
-                        value.casefold() in ("asterisk", "asterisks")
-                        and not quoted_value
-                    ):
-                        value = "*"
-                    grounded_in_request = value == "*" or (
-                        value.casefold() in ("asterisk", "asterisks")
-                        and quoted_value
-                    )
-                else:
-                    grounded_in_request = value in request
-                explicitly_empty = any(
-                    f"{quote}{quote}" in request
-                    for quote in ("'", '"', "`")
-                )
-                if (
-                    not grounded_in_request
-                    or (not value and not explicitly_empty)
-                ):
-                    raise DecodingError(
-                        f"Parameter {key!r} value {value!r} is not present "
-                        "in the request."
-                    )
-                grounded[key] = value
+                if type_name == "number":
+                    value = float(value)
             elif type_name == "boolean":
-                literal = "true" if value is True else "false"
-                if type(value) is not bool or not re.search(
-                    rf"\b{literal}\b", request, re.IGNORECASE
-                ):
-                    raise DecodingError(
-                        f"Parameter {key!r} value {value!r} is not present "
-                        "in the request."
-                    )
+                if type(value) is not bool:
+                    raise DecodingError(f"{key!r} must be a boolean.")
             elif type_name == "null":
-                if value is not None or not re.search(
-                    r"\b(?:null|none)\b", request, re.IGNORECASE
-                ):
-                    raise DecodingError(
-                        f"Parameter {key!r} null value is not present "
-                        "in the request."
-                    )
-                grounded[key] = value
-        return grounded
+                if value is not None:
+                    raise DecodingError(f"{key!r} must be null.")
+            else:
+                raise DecodingError(
+                    f"Unsupported type {type_name!r} for {key!r}."
+                )
+            validated[key] = value
+        return validated
 
     def _parse_result(self, request: str, raw: str) -> FunctionCallResult:
         try:
             data = json.loads(raw)
             name = data["name"]
             spec = self._specs[name]
-            grounded_parameters = self._validate_grounding(
+            params = self._validate_parameters(
                 request, spec, data["parameters"]
             )
-            params = {
-                key: self._coerce(spec.parameters[key], val)
-                for key, val in grounded_parameters.items()
-            }
         except (ValueError, KeyError, TypeError) as exc:
             raise DecodingError(f"Invalid generated output: {exc!r}")
         return FunctionCallResult(

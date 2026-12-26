@@ -60,6 +60,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=2,
         help="number of prompts to decode together (default: 2)",
     )
+    parser.add_argument(
+        "--min-match-margin",
+        type=float,
+        default=1.0,
+        help="minimum Yes-over-No logit margin required to accept a match "
+        "(default: 1.0)",
+    )
+    parser.add_argument(
+        "--debug-match-margins",
+        action="store_true",
+        help="print the match margin for each candidate function",
+    )
     return parser.parse_args(argv)
 
 
@@ -97,6 +109,8 @@ def run(args: argparse.Namespace) -> int:
             llm=llm,
             functions=[d.to_spec() for d in definitions],
             vocab=vocab,
+            min_match_margin=args.min_match_margin,
+            debug_margins=args.debug_match_margins,
         )
     except (DataError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

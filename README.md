@@ -84,7 +84,9 @@ uv run python -m src \
   [--functions_definition <file>] \
   [--input <file>] \
   [--output <file>] \
-  [--batch-size N]
+  [--batch-size N] \
+  [--min-match-margin VALUE] \
+  [--debug-match-margins]
 ```
 
 | Option | Default |
@@ -93,6 +95,15 @@ uv run python -m src \
 | `--input` | `data/input/function_calling_tests.json` |
 | `--output` | `data/output/function_calling_results.json` |
 | `--batch-size` | `2` (prompts decoded together; lower to `1` if memory is tight) |
+| `--min-match-margin` | `1.0` (minimum Yes-over-No logit margin; increase to reject more uncertain matches) |
+| `--debug-match-margins` | Off (print each candidate's match margin to stderr) |
+
+Requests are rejected as no-match when the model does not clearly prefer
+`Yes` for the selected function. Incomplete, ambiguous, or unrelated prompts
+should be rejected; this is still a model-based confidence check, so tune the
+margin against representative prompts. For example, use
+`--debug-match-margins` to inspect scores and raise `--min-match-margin` when
+unmatched prompts are still accepted.
 
 The output folder is created if it does not exist. Setup errors are reported as a one-line message on stderr with exit code 1. If an individual prompt cannot be decoded, it is skipped with a warning and the remaining prompts are processed.
 
