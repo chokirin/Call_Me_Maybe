@@ -84,10 +84,6 @@ uv run python -m src \
   [--functions_definition <file>] \
   [--input <file>] \
   [--output <file>] \
-  [--batch-size N] \
-  [--min-match-margin VALUE] \
-  [--debug-match-margins]
-```
 
 | Option | Default |
 | --- | --- |

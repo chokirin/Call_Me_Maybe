@@ -181,17 +181,17 @@ class ConstrainedDecoder(BaseModel):
         no = _log_sum_exp([logits[t] for t in self._no_ids])
         return yes - no
 
-    def _verify_match(self, item: _GenerationItem, name: str) -> None:
+    def _verify_match(self, request: str, name: str) -> None:
         """Reject the request if the chosen function does not fit it.
 
         Raises:
             DecodingError: If the Yes/No margin is below the threshold.
         """
-        margin = self._match_margin(item.request, name)
+        margin = self._match_margin(request, name)
         if self.debug_margins:
             print(
                 f"[match] {name} margin={margin:+.2f} "
-                f"request={item.request!r}",
+                f"request={request!r}",
                 file=sys.stderr,
             )
         if margin < self.min_match_margin:
@@ -219,7 +219,7 @@ class ConstrainedDecoder(BaseModel):
                 and item.state.seg_state == ("", 0)
             ):
                 chosen = self._select_best_function(item)
-                self._verify_match(item, chosen)
+                self._verify_match(item.request, chosen)
                 item.input_ids.extend(self._encode(chosen))
                 item.state = self._fsm.advance(item.state, chosen)
                 item.generated += chosen

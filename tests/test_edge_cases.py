@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 import pytest
 
 from src.constrained_decoder import ConstrainedDecoder, DecodingError
@@ -135,10 +133,7 @@ def test_ambiguous_match_is_rejected_below_confidence_margin() -> None:
     decoder = _decoder(spec, yes_logit=0.5, no_logit=0.0)
 
     with pytest.raises(DecodingError, match="No available function matches"):
-        decoder._verify_match(
-            SimpleNamespace(request="What is the result?"),
-            spec.name,
-        )
+        decoder._verify_match("What is the result?", spec.name)
 
 
 def test_multiple_parameters_are_validated_independently() -> None:
